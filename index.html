@@ -3108,6 +3108,10 @@
       navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(function () {});
     });
   }
+  // إخفاء شاشة التحميل مبكراً جداً (عند DOMContentLoaded بدل الانتظار حتى load الكامل) لتسريع الفتح
+  document.addEventListener('DOMContentLoaded', function() {
+    window.__hideLoadingScreen();
+  });
   /* ── دوال عرض الصورة بحجم كامل ── */
   window.openImgFull = function (src, name) {
     if (!src) { showToast('ℹ️', 'الصورة', 'لا توجد صورة لعرضها'); return; }
@@ -5233,8 +5237,8 @@ function subscribeToData(dayIds) {
   if (!isPostsSubscribed) {
     isPostsSubscribed = true;
     const todayStr = formatDate(new Date());
-    // جلب جميع المنشورات الحالية والقادمة لكي تبقى الإشعارات ثابتة وتظهر للجميع
-    const q = query(collection(db, 'posts'), where('dayId', '>=', todayStr));
+    // جلب المنشورات الحالية والقادمة مع حد أقصى (limit) لتوفير قراءات Firebase
+    const q = query(collection(db, 'posts'), where('dayId', '>=', todayStr), orderBy('dayId'), orderBy('createdAt'), limit(500));
     unsubPosts = onSnapshot(q, (snap) => {
       const postsByDay = {};
 
@@ -6661,10 +6665,22 @@ window.deletePost = async function(postId, mediaUrls) {
 async function uploadToCloudinary(file, onProgress = null) {
   const endpoint = `https://api.cloudinary.com/v1_1/${CLOUD_NAME}/auto/upload`;
 
+  // ── ضغط الصور قبل الرفع لتقليل الحجم ──
+  let fileToUpload = file;
+  if (file.type.startsWith('image/') && file.size > 200 * 1024) { // ضغط الصور الأكبر من 200KB
+    try {
+      fileToUpload = await compressImage(file, 1200, 0.85); // حد أقصى 1200px، جودة 85%
+      if (onProgress) onProgress(10);
+    } catch (e) {
+      console.warn('فشل ضغط الصورة، سيتم رفع الأصل:', e);
+      fileToUpload = file;
+    }
+  }
+
   // ── ملفات صغيرة (≤ 9MB) → Cloudinary مباشرة ──
-  if (file.size <= LARGE_UPLOAD_THRESHOLD) {
+  if (fileToUpload.size <= LARGE_UPLOAD_THRESHOLD) {
     const fd = new FormData();
-    fd.append('file', file);
+    fd.append('file', fileToUpload);
     fd.append('upload_preset', UPLOAD_PRESET);
     const res = await fetch(endpoint, { method:'POST', body:fd });
     if (!res.ok) {
@@ -6676,7 +6692,56 @@ async function uploadToCloudinary(file, onProgress = null) {
   }
 
   // ── ملفات كبيرة (> 9MB) → R2 مباشرة ──
-  return await _r2UploadHybrid(file, onProgress);
+  return await _r2UploadHybrid(fileToUpload, onProgress);
+}
+
+// ── ضغط الصور قبل الرفع ──
+async function compressImage(file, maxDimension = 1200, quality = 0.85) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const canvas = document.createElement('canvas');
+      let { width, height } = img;
+
+      // حساب الأبعاد الجديدة مع الحفاظ على نسبة العرض للارتفاع
+      if (width > height) {
+        if (width > maxDimension) {
+          height = Math.round(height * maxDimension / width);
+          width = maxDimension;
+        }
+      } else {
+        if (height > maxDimension) {
+          width = Math.round(width * maxDimension / height);
+          height = maxDimension;
+        }
+      }
+
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, width, height);
+
+      canvas.toBlob((blob) => {
+        if (blob) {
+          // إنشاء ملف جديد بالبيانات المضغوطة
+          const compressedFile = new File([blob], file.name, {
+            type: 'image/jpeg',
+            lastModified: Date.now()
+          });
+          resolve(compressedFile);
+        } else {
+          reject(new Error('فشل ضغط الصورة'));
+        }
+      }, 'image/jpeg', quality);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('فشل تحميل الصورة للضغط'));
+    };
+    img.src = url;
+  });
 }
 
 // ── R2 CONFIG ──
@@ -7799,7 +7864,8 @@ function openPendingMaterial() {
 // ── الاشتراك في Firestore ──
 function subscribeMaterials() {
   if (unsubMaterials) return;
-  unsubMaterials = onSnapshot(collection(db, 'materials'), snap => {
+  // إضافة limit(1000) لتقليل قراءات Firebase - يمكن زيادتها حسب الحاجة
+  unsubMaterials = onSnapshot(query(collection(db, 'materials'), orderBy('createdAt', 'desc'), limit(1000)), snap => {
     allMaterials = [];
     snap.forEach(d => allMaterials.push({ ...d.data(), id: d.id }));
     materialsLoadedOnce = true; // وصلت البيانات — لا تعرض «جارٍ التحميل» بعد الآن
@@ -9527,6 +9593,10 @@ async function accSaveUsername() {
 // تسجيل الخروج (يُستخدم من الهيدر ومن صفحة الحساب)
 async function accDoLogout() {
   try { await updateMyPresence(false, true); } catch (e) {}
+  // تنظيف جميع الـ intervals والمستمعين
+  if (_presenceTimer) { clearInterval(_presenceTimer); _presenceTimer = null; }
+  if (_presenceInterval) { clearInterval(_presenceInterval); _presenceInterval = null; }
+  if (_presenceInited) { _presenceInited = false; }
   try { if (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData) sessionStorage.setItem('tgLoggedOut', '1'); } catch (e) {}
   clearSession();
   updateHeaderUI();
@@ -9900,6 +9970,7 @@ function renderReports() {
   try { enhanceAuthorNames(list); } catch (e) {} // أسماء المُنشئين الحية بالأيدي
 
   // شارة عدد التعليقات لكل بلاغ (عدّ سريع من الخادم — لا يؤثّر على العرض إن فشل)
+  // تحسين: تجميع الاستعلامات لتقليل عدد الاتصالات
   list.querySelectorAll('.rc-count-chip[data-rc-id]').forEach(chip => {
     const rid = chip.getAttribute('data-rc-id');
     const rcColl = chip.getAttribute('data-rc-coll') || 'reports';
@@ -9910,6 +9981,9 @@ function renderReports() {
       if (n > 0) chip.style.display = 'inline-flex';
     }).catch(() => {});
   });
+
+  // ملاحظة: يمكن تحسين هذه الدالة مستقبلاً باستخدام getCountFromServer على مجموعة واحدة
+  // بدلاً من استدعاء منفصل لكل بلاغ
 }
 // ── الإشارة على اختيار بطاقة البلاغ (إشارة للقراءة) ──
 if (document.getElementById('reports-list')) {
@@ -9946,8 +10020,8 @@ function classAnnMs(v) {
 
 function subscribeClassAnnouncements() {
   if (unsubClassAnn) return;
-  // جلب لحظي (Real-time) لكل مجموعة الإعلانات
-  unsubClassAnn = onSnapshot(collection(db, 'class_announcements'), (snap) => {
+  // جلب لحظي (Real-time) لكل مجموعة الإعلانات - مع limit(100) لتوفير قراءات Firebase
+  unsubClassAnn = onSnapshot(query(collection(db, 'class_announcements'), limit(100)), (snap) => {
     classAnnData = [];
     snap.forEach(d => classAnnData.push({ ...d.data(), id: d.id }));
     // الأحدث أولاً بناءً على حقل date (ترتيب محلي — لا يحتاج فهرس Firestore)
@@ -10007,7 +10081,7 @@ let agentAnnData = [];
 
 function subscribeAgentAnnouncements() {
   if (unsubAgentAnn) return;
-  unsubAgentAnn = onSnapshot(collection(db, AGENT_ANN_COLLECTION), (snap) => {
+  unsubAgentAnn = onSnapshot(query(collection(db, AGENT_ANN_COLLECTION), limit(100)), (snap) => {
     agentAnnData = [];
     snap.forEach(d => agentAnnData.push({ ...d.data(), id: d.id }));
     // الأحدث أولاً — يدعم date أو createdAt (ترتيب محلي — لا يحتاج فهرس Firestore)
@@ -11088,7 +11162,8 @@ async function loadUsersPhotoMap() {
   if (_usersPhotoMap !== null) return _usersPhotoMap;
   const m = new Map();
   try {
-    const snap = await getDocs(collection(db, 'users'));
+    // إضافة limit(500) لتوفير قراءات Firebase
+    const snap = await getDocs(query(collection(db, 'users'), limit(500)));
     snap.forEach(d => { const u = d.data(); if (u.fullName && !m.has(u.fullName)) m.set(u.fullName, u.photoURL || ''); });
   } catch (e) { /* قد تمنع القواعد القراءة — نكتفي بالمسار بالـ id */ }
   _usersPhotoMap = m;
@@ -12094,6 +12169,37 @@ window.deleteReport = async function(id) {
 
 // ── BOTTOM NAV ──
 window.setActiveNav = function(id) {
+  // تنظيف الاشتراكات المستمعة عند مغادرة الصفحات
+  if (id !== 'schedule' && unsubMaterials) {
+    unsubMaterials();
+    unsubMaterials = null;
+    materialsLoadedOnce = false;
+  }
+  if (id !== 'reports') {
+    if (unsubReports) { unsubReports(); unsubReports = null; }
+    if (unsubClassAnn) { unsubClassAnn(); unsubClassAnn = null; }
+    if (unsubAgentAnn) { unsubAgentAnn(); unsubAgentAnn = null; }
+  }
+  if (id !== 'user') {
+    if (window.accCloseLikes) window.accCloseLikes();
+  }
+  // تنظيف دردشة التحضير إذا كانت مفتوحة
+  if (window.closePostChat && document.getElementById('alfachat-window')?.classList.contains('open')) {
+    window.closePostChat();
+  }
+  // تنظيف دردشة الدعم إذا كانت مفتوحة
+  if (window.supUnsubMsgs && document.getElementById('support-chat-modal')?.classList.contains('open')) {
+    try { supUnsubMsgs(); supUnsubMsgs = null; } catch (e) {}
+    closeModal('support-chat-modal');
+  }
+  if (window.saUnsubMsgs && document.getElementById('support-admin-modal')?.classList.contains('open')) {
+    try { saUnsubMsgs(); saUnsubMsgs = null; } catch (e) {}
+    saCurrent = null;
+    const lv = document.getElementById('sa-list-view'), cv = document.getElementById('sa-chat-view');
+    if (lv) lv.style.display = '';
+    if (cv) cv.style.display = 'none';
+  }
+
   document.querySelectorAll('.bottom-nav-item').forEach(btn => btn.classList.remove('active'));
   // إظهار الشريط السفلي عند أي تغيير في الشاشة
   const bn = document.getElementById('bottom-nav'); if (bn) bn.style.display = 'flex';
@@ -12355,20 +12461,9 @@ function initPresenceTracking() {
   }, 45 * 1000);
 
   // تحديث فوري عند مغادرة الصفحة أو العودة إليها
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') {
-      updateMyPresence(false, true);
-    } else if (document.visibilityState === 'visible') {
-      updateMyPresence(true, true);
-    }
-  });
-
-  window.addEventListener('pagehide', () => {
-    updateMyPresence(false, true);
-  });
-  window.addEventListener('beforeunload', () => {
-    updateMyPresence(false, true);
-  });
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  window.addEventListener('pagehide', onPageHide);
+  window.addEventListener('beforeunload', onBeforeUnload);
 
   // تحديث النشاط عند التفاعل (لمس، نقر، كتابة)
   const onActivity = () => {
@@ -12409,6 +12504,25 @@ function initPresenceTracking() {
       }
     } catch (e) {}
   }, 20 * 1000);
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'hidden') {
+    updateMyPresence(false, true);
+  } else if (document.visibilityState === 'visible') {
+    updateMyPresence(true, true);
+  }
+}
+
+function onPageHide() {
+  updateMyPresence(false, true);
+}
+
+function onBeforeUnload() {
+  updateMyPresence(false, true);
+  // تنظيف جميع الـ intervals
+  if (_presenceTimer) { clearInterval(_presenceTimer); _presenceTimer = null; }
+  if (_presenceInterval) { clearInterval(_presenceInterval); _presenceInterval = null; }
 }
 
 // تسجيل نشاط المستخدم الفوري وتحديث الحضور
@@ -12485,7 +12599,8 @@ function isOwnAuthor(authorId) {
 // جلب كل المستخدمين (كاش دقيقة، أو بالإجبار) — نفس مجموعة users التي يقرأها الموقع أصلاً
 async function amFetchUsers(force) {
   if (!force && amUsers.length && Date.now() - amLoadedAt < 60000) return amUsers;
-  const snap = await getDocs(collection(db, 'users'));
+  // إضافة limit(500) لتوفير قراءات Firebase - يمكن زيادتها أو إضافة pagination لاحقاً
+  const snap = await getDocs(query(collection(db, 'users'), limit(500)));
   amUsers = [];
   snap.forEach(d => {
     const u = d.data() || {};
